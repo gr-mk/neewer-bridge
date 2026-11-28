@@ -1314,6 +1314,51 @@ class AS600BHomeKitTest(AS600BScaffold):
         self.assertEqual(self.frames_of(FakeBridge.sent)[-1], (45.0, "exp"))
         self.assertTrue(all(frame[2:4] in ("90", "8d") for frame in FakeBridge.sent))
 
+    def test_back_after_bedtime_it_is_tracking_at_the_night_setting(self):
+        # 2026-11-27: off at 22:58 as he left, on at 23:01 as he came back,
+        # with the automation's stored look; it came on at 6500K and tracking went off.
+        with open(cli.SUNDIAL_CONFIG_FILE, "w") as handle:
+            handle.write("[sleep]\nwake = 07:00\nbedtime = 23:00\n")
+        os.remove(os.path.join(cli.TRACKING_DIR, "settings.json"))   # the switch in use
+        midnight = time.mktime(time.localtime()[:3] + (0, 0, 0, 0, 0, -1))
+        clock = {"now": midnight + 22 * 3600 + 58 * 60}
+        saved = cli.time.time
+        cli.time.time = lambda: clock["now"]
+        self.addCleanup(lambda: setattr(cli.time, "time", saved))
+
+        def at(hour, minute, day=0, sky=NIGHT):
+            clock["now"] = midnight + day * 86400 + hour * 3600 + minute * 60
+            cli.write_json(cli.SUNDIAL_STATE_FILE, {"target": sky})
+            os.utime(cli.SUNDIAL_STATE_FILE, (clock["now"], clock["now"]))
+
+        def apply():
+            light = cli.Light(argparse.Namespace(bridge=None, mac=None, quiet=True))
+            return cli.follow_apply(light, now=clock["now"], sunrise_running=lambda: False)
+
+        at(22, 58)
+        self.link = self.homekit.LightLink()
+        self.write(On=False)                             # he leaves
+        at(23, 0)
+        self.assertIn("off by hand", apply())
+        cli.write_json(os.path.join(cli.TRACKING_DIR, "tracking.json"),
+                       {"on": False, "since": clock["now"], "by": "light", "why": "set by hand"})
+        at(23, 1)
+        FakeBridge.sent = []
+        self.write(On=True, Brightness=70, Hue=0, Saturation=0)   # back: the automation's stored look
+        self.assertEqual((self.state()["on"], self.state()["kelvin"], self.state()["output"]), (True, 2700, 5))
+        track = cli.tracking()
+        self.assertEqual((track["on"], track["by"]), (True, "home"))
+        at(23, 2)
+        self.assertIn("switched on from Apple Home at 23:01, at the night setting", apply())
+        sent = list(FakeBridge.sent)
+        at(3, 0, day=1)
+        apply()
+        self.assertEqual(FakeBridge.sent, sent)          # nothing more at night
+        self.assertTrue(cli.tracking()["on"])
+        at(6, 40, day=1, sky=DUSK)
+        apply()
+        self.assertGreater(self.state()["output"], 5)    # followed in the morning
+
     def test_a_fresh_start_sends_output_on_exp(self):
         cli.write_json(cli.STATE_FILE, {"on": False, "mode": "white", "kelvin": 4000, "brightness": 39.7, "curve": "exp",
                                         "shown": {"curve": "exp", "brightness": None, "kelvin": None}})

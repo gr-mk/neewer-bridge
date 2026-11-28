@@ -1451,6 +1451,9 @@ def night_sentence(night, on, morning, settings):
         return "off by hand; on at %s" % hhmm(morning) if settings["morning_on"] else "off by hand; left alone tonight"
     if night.get("why") == "sunrise":
         return "a sunrise was running at bedtime; left alone tonight"
+    if night.get("why") == "home":
+        return "switched on from Apple Home at %s, at the night setting; followed again in the morning" % hhmm(
+            night["since"])
     if night.get("since"):
         return "on by hand since %s; left alone tonight" % hhmm(night["since"])
     return "on by hand; left alone tonight"
@@ -1514,6 +1517,14 @@ def bedtime_step(light, memory, settings, now, send, sunrise_running):
             on = light.state.get("on") is True
         if send:
             memory["night"] = night
+    fresh_at = float(memory.get("fresh_at") or 0)
+    if on and night.get("why") not in ("home", "sunrise") and fresh_at >= start \
+            and follow_look(light.state) == memory.get("sent"):
+        # Switched on from Apple Home since bedtime and given the night
+        # setting there (fresh_start_look): back to tracking, nothing by hand.
+        night = {"start": start, "state": "skip", "why": "home", "since": fresh_at}
+        if send:
+            memory["night"] = night
     if night["state"] == "off" and on:
         # Switched back on by hand. Left alone; it is not switched off twice.
         night = {"start": start, "state": "skip", "why": "hand", "since": now}
@@ -1570,16 +1581,19 @@ def starting_now(memory, settings, on, now):
         memory["fresh"] = False
 
 
-def fresh_start_look(now=None):
+def fresh_start_look(now=None, by_night=False):
     """(kelvin, brightness) a light switched on right now should get, or None.
 
-    None when fresh starts or following are switched off, at night, or when
-    sundial cannot be read. The Apple Home service asks this as Home switches
-    the light on, so there is no minute of the old setting first.
+    None when fresh starts or following are switched off, when sundial cannot
+    be read, or at night unless `by_night`. The Apple Home service asks this
+    as Home switches the light on, so there is no minute of the old setting
+    first. It asks `by_night` too: coming home after bedtime, Home's arrival
+    automation switches the light on with whatever it last stored (70%, a
+    white), and the light should go back to tracking, at the night setting.
     """
     now = time.time() if now is None else now
     settings = follow_settings()
-    if not settings["enabled"] or not settings["fresh_start"] or in_night(settings, now):
+    if not settings["enabled"] or not settings["fresh_start"] or (in_night(settings, now) and not by_night):
         return None
     try:
         return follow_target(sundial_target(now), settings)

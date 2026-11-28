@@ -1706,9 +1706,63 @@ class HomeTrackingTest(Case):
     def test_on_from_home_while_tracking_is_off(self):
         self.write(Brightness=40, ColorTemperature=300)
         self.write(On=False)
-        self.write(On=True)                              # a fresh start: the sun's setting, once
+        track = dict(cli.tracking(), since=time.time() - 3600)   # he left an hour ago
+        cli.write_json(os.path.join(cli.TRACKING_DIR, "tracking.json"), track)
+        self.write(On=True, Brightness=70, Hue=0, Saturation=0)  # home again: the automation's stored look
         self.assertEqual((self.net.bulb(MACS[0])["temp"], self.shown()), (6500, (7, [100])))
-        self.assertFalse(cli.tracking()["on"])           # but tracking stays off
+        track = cli.tracking()
+        self.assertEqual((track["on"], track["by"]), (True, "home"))   # back to tracking
+
+
+class ComingHomeTest(BedtimeScaffold):
+    """Home's automations: off on leaving, on with a stored look on coming back, here after bedtime."""
+
+    def setUp(self):
+        super().setUp()
+        os.remove(os.path.join(cli.TRACKING_DIR, "settings.json"))   # the switch is the default
+        self.clock_at(22, 0)
+        saved = cli.time.time
+        cli.time.time = lambda: self.when
+        self.addCleanup(lambda: setattr(cli.time, "time", saved))
+        self.link = homekit.Link(self.fixture)
+        self.link.poll()
+
+    def clock_at(self, hour, minute, day=0):
+        self.when = self.midnight + day * 86400 + hour * 3600 + minute * 60
+        cli.write_json(cli.SUNDIAL_STATE_FILE, {"target": self.sky})
+        os.utime(cli.SUNDIAL_STATE_FILE, (self.when, self.when))
+
+    def write(self, **values):
+        self.link.apply_home(values)
+        self.link.send_wanted()
+
+    def test_back_after_bedtime_it_is_tracking_at_the_night_setting(self):
+        self.clock_at(22, 58)
+        self.write(On=False)                             # he leaves
+        self.assertIn("off by hand", self.apply(23, 0))
+        cli.write_json(os.path.join(cli.TRACKING_DIR, "tracking.json"),
+                       {"on": False, "since": self.when, "by": "light", "why": "set by hand"})
+        self.clock_at(23, 1)
+        self.write(On=True, Brightness=70, Hue=0, Saturation=0)   # back: the automation's stored look
+        setting = self.fixture.state()["setting"]
+        self.assertEqual((setting["on"], setting["kelvin"], setting["brightness"]), (True, 2700, 1))
+        track = cli.tracking()
+        self.assertEqual((track["on"], track["by"]), (True, "home"))
+        sent = self.sets()
+        line = self.apply(23, 2)
+        self.assertIn("switched on from Apple Home at 23:01, at the night setting", line)
+        self.assertIn("switched on from Apple Home at 23:01", self.status())
+        self.apply(3, 0, day=1)
+        self.assertEqual(self.sets(), sent)              # nothing more at night
+        self.assertTrue(cli.tracking()["on"])
+        self.sky = DUSK
+        self.assertIn("white", self.apply(7, 30, day=1))  # and followed in the morning
+        self.assertNotEqual(self.fixture.state()["setting"]["brightness"], 1)
+
+    def test_switched_on_by_hand_at_night_is_still_left_alone(self):
+        self.assertIn("off for the night", self.apply(23, 0) or self.status())
+        self.switch(True)                                # at the wall, not from Home
+        self.assertIn("left alone tonight", self.apply(1, 0, day=1))
 
 
 class HomeKitTest(Case):

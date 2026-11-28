@@ -200,10 +200,13 @@ class Link:
 
     def apply_home(self, values):
         with self.lock:
-            # A fresh start: switched on by day, the fixture goes straight to
-            # the sun's setting, not back to how it was left, and is the
-            # follower's from then on.
-            fresh = cli.fresh_start_setting(self.fixture) if values.get("On") and not self.wanted["on"] else None
+            # A fresh start: switched on, the fixture goes straight to the
+            # sun's setting (by night, the night setting), not back to how it
+            # was left nor to what Home sends with the "on" (an arrival
+            # automation sends the brightness and colour it stored), and is
+            # the follower's from then on, with sun tracking on again.
+            fresh = cli.fresh_start_setting(self.fixture, by_night=True) \
+                if values.get("On") and not self.wanted["on"] else None
             if fresh is not None:
                 self.wanted, self.owner = fresh, "follow"
             else:
@@ -252,6 +255,9 @@ class Link:
                 self.fixture.claim("follow")
                 self.fixture.fresh_done()
                 log.info("fresh start: switched on at %s", self.fixture.describe(target))
+                if cli.tracking_settings()["switch"] and not cli.tracking()["on"]:
+                    cli.set_tracking(True, "home", "the fixture was switched on from Apple Home")
+                    log.info("sun tracking on: the fixture was switched on from Apple Home")
             # A colour or brightness from Home turns sun tracking off.
             cli.custom_check(self.fixture)
         except cli.Failure as failure:

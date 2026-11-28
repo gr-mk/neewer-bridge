@@ -192,9 +192,12 @@ class LightLink:
     def apply_home(self, values):
         with self.lock:
             wanted = self.wanted
-            # A fresh start: switched on by day, the light goes straight to
-            # the sun's setting, not back to how it was left.
-            fresh = cli.fresh_start_look() if values.get("On") and not wanted["on"] else None
+            # A fresh start: switched on, the light goes straight to the sun's
+            # setting (by night, the night setting), not back to how it was
+            # left nor to what Home sends with the "on" (an arrival automation
+            # sends the brightness and colour it stored), and sun tracking is
+            # on again.
+            fresh = cli.fresh_start_look(by_night=True) if values.get("On") and not wanted["on"] else None
             if fresh is not None:
                 wanted.update(on=True, mode="white", kelvin=fresh[0], output=float(fresh[1]), tint=0)
                 self.fresh = True
@@ -310,6 +313,10 @@ class LightLink:
             self.fresh = False
             cli.fresh_start_done()
             log.info("fresh start: switched on at %s", cli.describe(target))
+            if cli.tracking_settings()["switch"] and not cli.tracking()["on"]:
+                # After the record above, so the follower this starts takes the light as its own.
+                cli.set_tracking(True, "home", "the light was switched on from Apple Home")
+                log.info("sun tracking on: the light was switched on from Apple Home")
 
     # -- housekeeping, called on a timer
 

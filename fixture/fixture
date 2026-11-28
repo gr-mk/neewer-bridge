@@ -1296,6 +1296,9 @@ def night_sentence(night, on, morning, settings):
         return "off for the night; on at %s" % hhmm(morning) if settings["morning_on"] else "off for the night"
     if not on:
         return "off by hand; left alone tonight"
+    if night.get("why") == "home":
+        return "switched on from Apple Home at %s, at the night setting; followed again in the morning" % hhmm(
+            night["since"])
     if night.get("since"):
         return "on by hand since %s; left alone tonight" % hhmm(night["since"])
     return "on by hand; left alone tonight"
@@ -1324,16 +1327,19 @@ def in_night(settings, now):
 # memory["fresh"] says the same for what the record cannot show: a new day
 # beginning, and bulbs that did not answer (off at the wall).
 
-def fresh_start_setting(fixture, now=None):
+def fresh_start_setting(fixture, now=None, by_night=False):
     """The setting a fixture switched on right now should get, or None.
 
-    None when fresh starts or following are switched off, at night, or when
-    sundial cannot be read. The Apple Home service asks this as Home switches
-    the fixture on, so there is not a minute of the old setting first.
+    None when fresh starts or following are switched off, when sundial cannot
+    be read, or at night unless `by_night`. The Apple Home service asks this
+    as Home switches the fixture on, so there is not a minute of the old
+    setting first. It asks `by_night` too: coming home after bedtime, Home's
+    arrival automation switches the fixture on with whatever it last stored,
+    and the fixture should go back to tracking, at the night setting.
     """
     now = time.time() if now is None else now
     follow = follow_settings()
-    if not follow["enabled"] or not follow["fresh_start"] or in_night(follow, now):
+    if not follow["enabled"] or not follow["fresh_start"] or (in_night(follow, now) and not by_night):
         return None
     try:
         kelvin, brightness = follow_target(sundial_target(now), follow, fixture)
@@ -1401,6 +1407,12 @@ def bedtime_step(fixture, memory, follow, state, now, send):
             return "bedtime", "about to fade out and switch off for the night", False
         else:
             return "fade"
+        if send:
+            memory["night"] = night
+    if on and night.get("why") != "home" and state["by"] == "follow" and state["fresh_at"] >= start:
+        # Switched on from Apple Home since bedtime and given the night
+        # setting there (fresh_start_setting): back to tracking, nothing by hand.
+        night = {"start": start, "state": "skip", "why": "home", "since": state["fresh_at"]}
         if send:
             memory["night"] = night
     if night["state"] == "off" and on:

@@ -188,7 +188,7 @@ A light that was off and is switched on again by day goes straight to the sun's 
 - A new day begins afresh too. A light that is on when the morning time comes (half an hour before waking) is set from the sun then, even if it was set by hand during the night.
 - A brightness changed in the same minute as the switching on is not kept: the fresh start comes first. After it, a setting made by hand is held for two hours as ever.
 - **How quickly.** Switched on from Apple Home, the light comes on at the sun's setting at once: the Home service asks for it as it switches the light on. Switched on any other way (`neewer on`, the light's own button), it shows the old setting until the follower's next look, up to a minute.
-- **Not at night.** Between bedtime and the morning a light switched on by hand is left exactly as it comes on, as the bedtime rule says.
+- **At night, only from Apple Home.** Between bedtime and the morning a light switched on from Apple Home comes on at the night setting (`night_brightness`, `night_kelvin`), whatever Home sends with the "on": coming home after bedtime, the arrival automation sends the look it stored (70%, a white that came out as 6500K, on 2026-11-27). `neewer follow` then says `switched on from Apple Home at 23:01, at the night setting`, and the morning follows as usual. Switched on any other way at night (the light's own button, `neewer on`, the wall switch), it is left exactly as it comes on, as the bedtime rule says.
 - `"fresh_start": false` in `follow.json` goes back to the old way. `neewer follow` has a line for it: `due: when the light is switched on it goes straight to the sun's setting`, `made at 10:58`.
 
 ### Bedtime
@@ -271,7 +271,7 @@ fixture tracking off      # everything stays as it is
 How the other rules sit with it:
 
 - **Bedtime is not tracking.** The lights still fade out and go off at bedtime, and come on in the morning, whatever the switch says. By the morning time the switch is on again anyway.
-- **A fresh start does not turn tracking on.** With tracking off, a light switched on by day still comes on at the sun's setting, once, and is then left there. If you turned tracking off, switching a light on does not turn it back on behind your back.
+- **Switching a light on from Apple Home turns tracking back on.** A light that was off and is switched on from Home (the tile, or an arrival automation) comes on at the sun's setting, by night at the night setting, and sun tracking is on again for everything, so the monitors and the keyboard follow again too. This is so that coming home puts everything back on the sun. Switched on any other way (`neewer on`, `fixture on`, the light's button, the wall switch), a light still starts afresh, once, but tracking is left as it is.
 - **While it is off, the monitors and the keyboard are held too.** sundial is told to hold what the displays show now (`sundial manual` with no end), and let go when tracking comes back on. sundial's own `pause` and `movie` are separate and are left alone.
 - **Monitors or keyboard switched off stay off** when tracking comes on.
 
@@ -497,7 +497,7 @@ The rules are the Neewer light's:
 
 - **It switches the fixture off and on only at bedtime and in the morning**, by the same rule as the Neewer light (see Bedtime above), with the same settings in its own `follow.json`, with one difference: in the morning it comes on only if the bedtime fade switched it off. Switched off by hand, it stays off. Otherwise it never does, and while the fixture is off it does nothing.
 - **A setting made elsewhere wins.** A change from Apple Home, the `fixture` command, the WiZ app or a single bulb's tile turns sun tracking off, and the fixture is left alone until it is turned on again, with `fixture tracking on` or the Sun Tracking switch.
-- **Switched on by day, it starts afresh**, as the Neewer light does (see A fresh start above), with `"fresh_start"` in its own `follow.json`. From Apple Home's Sun tile it is immediate: no bulb is sent the old setting first. From anywhere else (`fixture on`, the WiZ app, a bulb's own tile, the wall switch) the old setting shows until the follower's next look, up to a minute. Bulbs that did not answer, as when the wall switch is off, count as having been off.
+- **Switched on by day, it starts afresh**, as the Neewer light does (see A fresh start above), with `"fresh_start"` in its own `follow.json`. Switched on from Apple Home it starts afresh at night too, at the night setting, and turns sun tracking back on, as the Neewer light does. From Apple Home's Sun tile it is immediate: no bulb is sent the old setting first. From anywhere else (`fixture on`, the WiZ app, a bulb's own tile, the wall switch) the old setting shows until the follower's next look, up to a minute. Bulbs that did not answer, as when the wall switch is off, count as having been off.
 - **It only sends when what a bulb should show changes**, and writes one line to the log each time. It does not round brightness to a whole number, so through dusk and dawn the fixture moves one bulb at a time, in twelfths of a percent.
 - If no bulb answers, or sundial has stopped, it tries again each minute and writes one line, not one a minute.
 
