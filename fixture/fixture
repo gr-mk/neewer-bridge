@@ -15,8 +15,9 @@ Every change is sent to all the bulbs at once, over the WiZ local protocol
     fixture follow              follow the sun: on, off, status, apply
 
 Brightness is the average dimming of the bulbs. A whole number is every bulb
-at that dimming. Fractions single some bulbs out, and white below 1% drives
-the bulbs' white LEDs directly; see `split`, `patterns` and `Fixture.raw`.
+at that dimming. Fractions single some bulbs out, and white below the bulbs'
+lowest dimming (1% on some bulbs, 10% on others) drives their white LEDs
+directly; see `split`, `patterns` and `Fixture.raw`.
 """
 
 import argparse
@@ -66,14 +67,15 @@ SETTINGS_DEFAULTS = {
     "min_colour_dimming": 10,   # and as a colour
     "kelvin_min": 2700,
     "kelvin_max": 6500,
-    # How white is made. "hybrid": the bulbs' own white from 1% up, and their
-    # white LEDs driven directly ("raw") below 1%. "raw": driven directly at
-    # every brightness.
+    # How white is made. "hybrid": the bulbs' own white from their lowest
+    # dimming (min_dimming) up, and their white LEDs driven directly ("raw")
+    # below it. "raw": driven directly at every brightness.
     "white_mode": "hybrid",
     # Raw settings matched by eye against the bulbs' own white, one per line:
     #   {"kelvin": 2700, "percent": 1, "c": 0, "w": 42, "dimming": 10}
     # means: cold LED 0 and warm LED 42 at dimming 10 looks the same as white
-    # 2700K at 1%. Empty means the bulbs are never driven directly.
+    # 2700K at 1%. Raw white below the floor needs a point whose percent is
+    # min_dimming. Empty means the bulbs are never driven directly.
     "raw_calibration": [],
     # While a slider is dragged in Apple Home: how many times a second the
     # newest setting is sent to the bulbs. 0 sends only when the bulbs have
@@ -503,24 +505,27 @@ class Fixture:
 
     # -- white from the raw LED levels
     #
-    # Ordinary white stops at dimming 1. The bulbs' cold and warm white LEDs
-    # can also be driven directly, at a dimming of 10 or more, and that goes far
-    # lower. What raw setting looks like what white is known only where someone
+    # Ordinary white stops at the bulbs' lowest dimming (min_dimming: 1 on some
+    # bulbs, 10 on others). The bulbs' cold and warm white LEDs can also be
+    # driven directly, at a dimming of 10 or more, and that goes far lower.
+    # What raw setting looks like what white is known only where someone
     # compared the two by eye: the points in raw_calibration. Everything else
     # is worked out from those points, and `covered` says when it is a guess.
 
     def anchor(self):
-        """(raw level, kelvin) that matches white at 1%, or None if there is no such point."""
+        """(raw level, kelvin, percent): the raw level that matches white at the
+        floor (min_dimming), or None if there is no such point."""
+        floor = self.floor("white")
         points = [point for point in self.settings["raw_calibration"]
-                  if point["percent"] == 1 and point["dimming"] == RAW_DIMMING]
-        if not points or self.floor("white") != 1:
+                  if point["percent"] == floor and point["dimming"] == RAW_DIMMING]
+        if not points:
             return None
         point = min(points, key=lambda point: abs(point["kelvin"] - RAW_WARM_KELVIN))
-        return point["c"] + point["w"], point["kelvin"]
+        return point["c"] + point["w"], point["kelvin"], floor
 
     def has_raw(self):
-        # Without a matched level, or on bulbs whose dimming stops above 1,
-        # white below the floor lights fewer bulbs instead, as a colour does.
+        # Without a level matched at the floor, white below the floor lights
+        # fewer bulbs instead, as a colour does.
         return self.anchor() is not None
 
     def cold_share(self, kelvin):
@@ -569,19 +574,21 @@ class Fixture:
         Returns units (the level wanted, in steps of one bulb: level x bulbs),
         dimming, share (the cold LED's part) and covered (False for a guess).
 
-        Below 1% the level is the 1% point's level times the brightness, at
-        dimming 10. At 1% and above ordinary white is used, unless white_mode
-        is "raw", and then the level and dimming come from `calibrated`.
+        Below the floor (min_dimming) the level is the floor point's level
+        times the brightness as a share of the floor, at dimming 10. From the
+        floor up ordinary white is used, unless white_mode is "raw", and then
+        the level and dimming come from `calibrated`.
         """
         anchor = self.anchor()
         if setting["mode"] != "white" or anchor is None:
             return None
         always, count = self.settings["white_mode"] == "raw", len(self.macs)
         kelvin, brightness = setting["kelvin"], setting["brightness"]
-        if brightness < 1:
-            units, dimming = clamp(1, int(round(brightness * anchor[0] * count)), anchor[0] * count), RAW_DIMMING
-            if units == anchor[0] * count and not always:
-                return None  # the top step is 1% itself
+        level, _, floor = anchor
+        if brightness < floor:
+            units, dimming = clamp(1, int(round(brightness / float(floor) * level * count)), level * count), RAW_DIMMING
+            if units == level * count and not always:
+                return None  # the top step is the floor itself
             covered = kelvin == anchor[1]
         elif not always:
             return None
@@ -605,7 +612,7 @@ class Fixture:
         if raw is None:
             brightness = setting["brightness"]
             if self.has_raw() and setting["mode"] == "white":
-                brightness = max(1, brightness)  # the top raw step is 1% itself
+                brightness = max(self.anchor()[2], brightness)  # the top raw step is the floor itself
             return split(brightness, count, self.floor(setting["mode"]))
         if raw["units"] < count:
             return raw["units"], 1, 0  # below every bulb at level 1: fewer bulbs
@@ -972,12 +979,12 @@ class Fixture:
             setting["hue"], setting["saturation"] = rgb_to_hue(
                 coloured[0].get("r", 0), coloured[0].get("g", 0), coloured[0].get("b", 0))
         # Brightness is the average over every bulb seen; one that is off counts as 0.
-        # A bulb on its raw white LEDs counts by the level that matches 1%.
-        top = float((self.anchor() or (0, 0))[0])
+        # A bulb on its raw white LEDs counts by the level that matches the floor.
+        top, floor = [float(x) for x in (self.anchor() or (0, 0, 1))[0::2]]
 
         def share(look):
             if top and "temp" not in look and not any(key in look for key in "rgb") and ("c" in look or "w" in look):
-                return (look.get("c", 0) + look.get("w", 0)) / top * look.get("dimming", 100) / RAW_DIMMING
+                return (look.get("c", 0) + look.get("w", 0)) / top * floor * look.get("dimming", 100) / RAW_DIMMING
             return look.get("dimming", 100)
         setting["brightness"] = tidy(sum(share(look) for look in looks) / float(len(actual)))
         if setting["mode"] != "colour" and not temperatures:
@@ -1460,7 +1467,7 @@ def fade_out(fixture, seconds):
     before = fixture.state()["setting"]
     top = before["brightness"]
     if before["mode"] == "white" and fixture.has_raw():
-        low = 1.0 / (fixture.anchor()[0] * len(fixture.macs))
+        low = float(fixture.anchor()[2]) / (fixture.anchor()[0] * len(fixture.macs))
     else:
         low = fixture.floor(before["mode"]) / float(len(fixture.macs))
     mine, shown, began = mark(), fixture.plan(before), clock()

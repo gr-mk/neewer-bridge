@@ -661,6 +661,48 @@ class BrightnessTest(Case):
         self.assertEqual(cli.main(["fade", "100"]), 1)  # these bulbs refuse; it is checked by reading back
 
 
+class RawFloorTenTest(Case):
+    """Bulbs whose white stops at dimming 10: raw white below 10%, matched by eye at 10%."""
+
+    def setUp(self):
+        super().setUp()
+        saved = cli.read_json(cli.path("fixture.json"), {})
+        saved["min_dimming"] = 10
+        saved["raw_calibration"] = [{"kelvin": 2700, "percent": 10, "c": 0, "w": 255, "dimming": 10}]
+        cli.write_json(cli.path("fixture.json"), saved)
+        self.fixture = cli.Fixture()
+
+    def warm(self):
+        for bulb in self.net.bulbs.values():
+            self.assertNotIn("temp", bulb)
+            self.assertEqual((bulb["dimming"], bulb["c"]), (10, 0))
+        return {bulb["mac"]: bulb["w"] for bulb in self.net.bulbs.values() if bulb["state"]}
+
+    def test_every_bulb_stays_lit_below_the_floor(self):
+        self.assertTrue(self.fixture.has_raw())
+        self.set(brightness=5)  # half the floor: 127.5 a bulb, so some a step higher
+        self.assertEqual(len(self.warm()), len(MACS))
+        self.assertEqual(sorted(set(self.warm().values())), [127, 128])
+        self.set(brightness=1)  # a tenth of the floor: about 25.5 a bulb
+        self.assertEqual(len(self.warm()), len(MACS))
+        self.assertTrue(all(level in (25, 26) for level in self.warm().values()))
+        self.set(brightness=10 / 255.0)  # level 1 on every bulb
+        self.assertEqual(self.warm(), {mac: 1 for mac in MACS})
+
+    def test_the_floor_and_up_is_ordinary_white(self):
+        for brightness in (10, 12.5, 100):
+            self.set(brightness=brightness)
+            for bulb in self.net.bulbs.values():
+                self.assertEqual(bulb["temp"], 2700)
+                self.assertNotIn("w", bulb)
+
+    def test_without_a_point_at_the_floor_bulbs_drop_out(self):
+        saved = cli.read_json(cli.path("fixture.json"), {})
+        saved["raw_calibration"] = [{"kelvin": 2700, "percent": 1, "c": 0, "w": 42, "dimming": 10}]
+        cli.write_json(cli.path("fixture.json"), saved)
+        self.assertFalse(cli.Fixture().has_raw())
+
+
 class RawTest(Case):
     """White below 1% on bulbs whose white LEDs can be driven directly."""
 
