@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""Keeps the Tidbyt's brightness with the sun, through the local Tronbyt server.
+
+Run once a minute (launchd). It reads what the sun calls for from sundial's
+state (~/bin/sundial runs every minute), turns that into a Tidbyt brightness,
+and sets it with the Tronbyt server's API when it differs:
+
+  daylight 0..1 (sundial's)   night_brightness .. day_brightness
+  bedtime wind-down 0..1      eases on down to bedtime_brightness
+
+It obeys the one Sun Tracking switch every light uses: with tracking off it
+does nothing. A brightness changed by hand (in the Tronbyt web page) is taken
+as the Tidbyt being set by hand, so tracking is switched off, as the lamp and
+the desk do. Switching tracking on again hands the Tidbyt back to the sun.
+
+    tidbyt-follow           apply once (what launchd runs)
+    tidbyt-follow status    what the sun calls for and what the Tidbyt shows
+    tidbyt-follow dry-run   what it would do, without setting anything
+
+Settings: ~/Library/Application Support/TidbytFollow/config.json
+"""
+
+import json
+import os
+import sqlite3
+import sys
+import time
+import urllib.error
+import urllib.request
+
+APP_DIR = os.environ.get("TIDBYT_FOLLOW_DIR") or os.path.expanduser("~/Library/Application Support/TidbytFollow")
+SUNDIAL_STATE_FILE = os.path.expanduser("~/.local/state/sundial/state.json")
+SUNDIAL_STALE_SECONDS = 300
+TRACKING_DIR = os.path.expanduser("~/Library/Application Support/SunTracking")
+
+DEFAULTS = {
+    "server": "http://127.0.0.1:8000",
+    # The server's database, read only, for the device and its API key.
+    "database": "/opt/homebrew/var/tronbyt-server/data/tronbyt.db",
+    "device": "",               # a device id; empty means the server's only (first) device
+    "day_brightness": 25,       # 0-100, as the Tronbyt page shows it
+    "night_brightness": 4,
+    "bedtime_brightness": 2,    # never 0: 0 blanks the display
+}
+
+
+def read_json(file, fallback):
+    try:
+        with open(file) as handle:
+            value = json.load(handle)
+    except (OSError, ValueError):
+        return fallback
+    return value if isinstance(value, type(fallback)) else fallback
+
+
+def write_json(file, value):
+    os.makedirs(os.path.dirname(file), exist_ok=True)
+    temporary = "%s.%d.tmp" % (file, os.getpid())
+    with open(temporary, "w") as handle:
+        json.dump(value, handle, indent=2, sort_keys=True)
+        handle.write("\n")
+    os.replace(temporary, file)
+
+
+def path(name):
+    return os.path.join(APP_DIR, name)
+
+
+def settings():
+    result = dict(DEFAULTS)
+    result.update({k: v for k, v in read_json(path("config.json"), {}).items() if k in DEFAULTS})
+    for key in ("day_brightness", "night_brightness", "bedtime_brightness"):
+        result[key] = max(1, min(100, int(result[key])))
+    return result
+
+
+def log(message):
+    print("%s  %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), message), flush=True)
+
+
+# ---------------------------------------------------------------- the sun and the switch
+
+def tracking():
+    return read_json(os.path.join(TRACKING_DIR, "tracking.json"), {})
+
+
+def tracking_on():
+    return tracking().get("on") is not False
+
+
+def tracking_off(why):
+    write_json(os.path.join(TRACKING_DIR, "tracking.json"),
+               {"on": False, "since": time.time(), "by": "tidbyt", "why": why})
+
+
+def sun(now=None):
+    """sundial's target (daylight, bedtime) or None if it is missing or old."""
+    now = time.time() if now is None else now
+    try:
+        if now - os.stat(SUNDIAL_STATE_FILE).st_mtime > SUNDIAL_STALE_SECONDS:
+            return None
+    except OSError:
+        return None
+    target = read_json(SUNDIAL_STATE_FILE, {}).get("target") or {}
+    if "daylight" not in target:
+        return None
+    return {"daylight": float(target["daylight"]), "bedtime": float(target.get("bedtime", 0.0)),
+            "elevation": target.get("sun_elevation")}
+
+
+def wanted(config, target):
+    """The Tidbyt brightness the sun calls for."""
+    day, night, bed = config["day_brightness"], config["night_brightness"], config["bedtime_brightness"]
+    value = night + (day - night) * target["daylight"]
+    value += (min(bed, value) - value) * target["bedtime"]
+    return max(1, int(round(value)))
+
+
+# ---------------------------------------------------------------- the Tronbyt server
+
+class Server:
+    def __init__(self, config):
+        self.config = config
+        con = sqlite3.connect("file:%s?mode=ro" % config["database"], uri=True, timeout=5)
+        try:
+            query = "select id, api_key from devices" + (" where id = ?" if config["device"] else "") + " limit 1"
+            row = con.execute(query, (config["device"],) if config["device"] else ()).fetchone()
+        finally:
+            con.close()
+        if not row:
+            raise SystemExit("no device in the Tronbyt server's database")
+        self.device, self.key = row
+
+    def call(self, method, body=None):
+        request = urllib.request.Request(
+            "%s/v0/devices/%s" % (self.config["server"], self.device), method=method,
+            data=None if body is None else json.dumps(body).encode(),
+            headers={"Authorization": "Bearer " + self.key, "Content-Type": "application/json"})
+        with urllib.request.urlopen(request, timeout=10) as response:
+            text = response.read()
+        return json.loads(text) if text else {}
+
+    def brightness(self):
+        return int(self.call("GET")["brightness"])
+
+    def set_brightness(self, value):
+        self.call("PATCH", {"brightness": int(value)})
+
+
+# ---------------------------------------------------------------- commands
+
+def apply(dry=False):
+    config = settings()
+    state = read_json(path("state.json"), {})
+    switch = tracking()
+    if switch.get("on") is False:
+        return 0
+    target = sun()
+    if target is None:
+        log("sundial has no recent state; leaving the Tidbyt alone")
+        return 0
+    want = wanted(config, target)
+    server = Server(config)
+    try:
+        shown = server.brightness()
+    except (urllib.error.URLError, OSError, ValueError, KeyError) as error:
+        log("Tronbyt server not answering: %s" % error)
+        return 1
+    # Changed by hand since we last set it, and tracking has not been switched on since?
+    last, at = state.get("set"), state.get("at", 0)
+    if last is not None and shown != last and float(switch.get("since", 0)) <= at:
+        if dry:
+            print("would switch sun tracking off: brightness %d was set by hand (last set %d)" % (shown, last))
+            return 0
+        tracking_off("Tidbyt brightness set by hand to %d" % shown)
+        write_json(path("state.json"), dict(state, handed=shown, handed_at=time.time()))
+        log("brightness set by hand to %d: sun tracking off" % shown)
+        return 0
+    if shown == want and last == want:
+        return 0
+    if dry:
+        print("would set brightness %d (shows %d)" % (want, shown))
+        return 0
+    if shown != want:
+        server.set_brightness(want)
+        log("sun %s, daylight %.2f, bedtime %.2f: brightness %d (was %d)" % (
+            target["elevation"], target["daylight"], target["bedtime"], want, shown))
+    write_json(path("state.json"), {"set": want, "at": time.time()})
+    return 0
+
+
+def status():
+    config = settings()
+    target = sun()
+    print("Sun tracking: %s" % ("on" if tracking_on() else "off (%s)" % tracking().get("why", "")))
+    if target is None:
+        print("Sun:          no recent sundial state")
+    else:
+        print("Sun:          elevation %s, daylight %.2f, bedtime %.2f -> brightness %d" % (
+            target["elevation"], target["daylight"], target["bedtime"], wanted(config, target)))
+    print("Levels:       day %d, night %d, bedtime %d" % (
+        config["day_brightness"], config["night_brightness"], config["bedtime_brightness"]))
+    try:
+        print("Tidbyt:       brightness %d" % Server(config).brightness())
+    except (urllib.error.URLError, OSError, ValueError, KeyError) as error:
+        print("Tidbyt:       server not answering (%s)" % error)
+    return 0
+
+
+def main(argv):
+    command = argv[0] if argv else "apply"
+    if command == "apply":
+        return apply()
+    if command == "dry-run":
+        return apply(dry=True)
+    if command == "status":
+        return status()
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
